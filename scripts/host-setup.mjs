@@ -174,9 +174,12 @@ const LABEL_MAX = 40;
 const LOGIN_MAX = 254;
 // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional sanitization of control bytes in labels and progress logs
 const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
-/** The shapes of an OpenSSH public host key line that Tailscale reports. */
+/** The shapes of an OpenSSH public host key line that Tailscale reports:
+ * OpenSSH 10.6's standard hybrid ssh-mldsa44-ed25519 alongside the classical
+ * algorithms, excluding retired experimental @openssh.com names and trailing
+ * fields so known_hosts lines stay pinned to validated keys only. */
 const HOST_KEY_RE =
-  /^(?:ssh-ed25519|ecdsa-sha2-nistp(?:256|384|521)|ssh-rsa) [A-Za-z0-9+/]+={0,2}$/;
+  /^(?:ssh-mldsa44-ed25519|ssh-ed25519|ecdsa-sha2-nistp(?:256|384|521)|ssh-rsa) [A-Za-z0-9+/]+={0,2}$/;
 /** A Tailscale SSH check prints a link the user must open; the page shows it. */
 export const CHECK_LINK_RE = /https:\/\/login\.tailscale\.com\/[A-Za-z0-9/_?=&.-]{1,200}/;
 /** sudo's words for a refused password (sudo 1.9). */

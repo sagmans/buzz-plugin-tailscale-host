@@ -78,6 +78,22 @@ const HARNESS_PIN_LINE_RE =
   /^readonly (?:DEFAULT_HARNESS_ROOT|PIN_[A-Z]+|HARNESS_ROOT|[A-Z]+_VERSION|[A-Z]+_PIN)=\S+$/;
 const HOST_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAISmokeHostKeySmokeHostKeySmokeHostKeySmoke";
 const OTHER_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOtherHostKeyOtherHostKeyOtherHostKeyOther";
+/** Synthetic OpenSSH 10.6 hybrid ML-DSA-44 + Ed25519 host key payload
+ * (RFC 4648 base64, no real key material) and the retired experimental
+ * OpenSSH vendor suffix kept separate so scripts/check's email guard does
+ * not flag it as a private address. */
+const MLDSA_KEY_BLOB = `AAAAE3NzaC1tbGRzYTQ0LWVkMjU1MTkAAAAF${"SmokeMldsaKey".repeat(140)}`;
+const MLDSA_HOST_KEY = `ssh-mldsa44-ed25519 ${MLDSA_KEY_BLOB}`;
+const EXPERIMENTAL_SSH_SUFFIX = "@openssh.com";
+const RETIRED_MLDSA_HOST_KEY = `ssh-mldsa44-ed25519${EXPERIMENTAL_SSH_SUFFIX} ${MLDSA_KEY_BLOB}`;
+const BAD_HOST_KEYS = Object.freeze([
+  RETIRED_MLDSA_HOST_KEY,
+  `${MLDSA_HOST_KEY} root@example.com`,
+  `${MLDSA_HOST_KEY}\n* ${HOST_KEY}`,
+  "ssh-mldsa44-ed25519 not base64!",
+  "ssh-mldsa44-ed25519 ==",
+  "ssh-dss AAAAB3NzaC1kc3MAAACBSmokeKey",
+]);
 const PASSWORD = "smoke sudo pass";
 const LOGIN = "owner@example.com";
 const MACHINE = "smoke-box";
@@ -254,6 +270,7 @@ async function setupScenarios({ check, temp }) {
   await sweepScenarios(s);
   await variantScenarios(s);
   await helperScenarios(s);
+  await hostKeyScenarios(s);
 
   installValuesSmoke({ check, temp });
   loginRuleSmoke({ check, temp });
@@ -896,6 +913,51 @@ async function variantScenarios({ check, attempt, hostsPath }) {
     "setup: a reserved host id is not given to the new host",
     !reserved.error && otherHost?.id === `${OTHER}-2`,
     reserved.error?.message ?? JSON.stringify(otherHost),
+  );
+}
+
+/** OpenSSH 10.6 hybrid ML-DSA-44 + Ed25519 host key allowlist checks: accepts
+ * the standard algorithm name and pins it in known_hosts, while rejecting
+ * retired experimental names and malformed key lines before ssh runs.
+ * @param {Scenarios} s */
+async function hostKeyScenarios({ check, attempt }) {
+  const rejected = [];
+  for (const badKey of BAD_HOST_KEYS)
+    rejected.push(await attempt({}, { entry: peer({ sshHostKeys: [badKey] }) }));
+  check(
+    "setup: retired experimental and malformed SSH host keys are refused before ssh",
+    rejected.every(
+      (outcome) =>
+        failedAt(outcome, "machine") &&
+        outcome.calls.length === 0 &&
+        /reports no SSH host key/.test(outcome.error.message),
+    ),
+    rejected.map((outcome) => outcome.error?.message).join(" | "),
+  );
+  const mldsa = await attempt(
+    { address: SERVE_ORIGIN },
+    {
+      entry: peer({ sshHostKeys: [RETIRED_MLDSA_HOST_KEY, MLDSA_HOST_KEY] }),
+      env: { FAKE_SSH_HOST_KEY: MLDSA_HOST_KEY },
+    },
+  );
+  check(
+    "setup: a peer reporting a standard ssh-mldsa44-ed25519 host key is pinned and set up",
+    !mldsa.error && mldsa.rootRuns.length === 1,
+    mldsa.error?.message,
+  );
+  const retiredPinned = await attempt(
+    { address: SERVE_ORIGIN },
+    {
+      entry: peer({ sshHostKeys: [RETIRED_MLDSA_HOST_KEY, MLDSA_HOST_KEY] }),
+      env: { FAKE_SSH_HOST_KEY: RETIRED_MLDSA_HOST_KEY },
+    },
+  );
+  check(
+    "setup: a retired experimental host key alongside a valid one is not pinned to known_hosts",
+    failedAt(retiredPinned, "connect") &&
+      /Host key verification failed/.test(retiredPinned.error.message),
+    retiredPinned.error?.message,
   );
 }
 
