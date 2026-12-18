@@ -32,7 +32,7 @@ REPO_TOP="$(cd "$SELF_DIR/.." && pwd -P)"
 HOOK_LIB="$REPO_TOP/.githooks/lib"
 # shellcheck source-path=SCRIPTDIR source=../.githooks/lib/tools.sh
 . "$HOOK_LIB/tools.sh"
-# run_with_timeout, which the checks below use, lives here.
+# The shared watchdog bounds local tools, installs, builds, and scanners on macOS too.
 # shellcheck source-path=SCRIPTDIR source=../.githooks/lib/helpers.sh
 . "$HOOK_LIB/helpers.sh"
 
@@ -53,6 +53,7 @@ CONFIG_EXAMPLE="$RUNNER_DIR/config.example.json"
 TOOLCHAIN_LINK="$RUNNER_DIR/buzz-app"
 RUNNER_LOCKFILE="$RUNNER_DIR/pnpm-lock.yaml"
 RUNNER_PACKAGE_JSON="$RUNNER_DIR/package.json"
+TSC_BIN="$RUNNER_DIR/node_modules/.bin/tsc"
 # The repo's formatter and linter at its pinned version in runner/package.json.
 BIOME_BIN="$RUNNER_DIR/node_modules/.bin/biome"
 BIOME_CONFIG=biome.json
@@ -98,13 +99,16 @@ MANIFEST_API_VERSION=1
 # to every function so old code cannot drift past them unnoticed.
 LIZARD_MAX_CCN=15
 LIZARD_MAX_LENGTH=100
-# Network scanners and the smoke run must not freeze a push.
+# Local checks, network scanners, builds, and the smoke run must not freeze a push.
+LOCAL_TIMEOUT_SECONDS=300
+BUILD_TIMEOUT_SECONDS=600
 SEMGREP_TIMEOUT_SECONDS=300
 TRIVY_TIMEOUT_SECONDS=300
 SMOKE_TIMEOUT_SECONDS=600
 # The runner install may fetch packages missing from the local pnpm store.
 PNPM_INSTALL_TIMEOUT_SECONDS=300
-SEMGREP_REGISTRY_CONFIG=p/javascript
+PNPM_AUDIT_TIMEOUT_SECONDS=120
+SEMGREP_RULES_DIR="$HOOK_LIB/semgrep"
 # Security floors: carry the December 2026 Node.js CVE fixes and pnpm's
 # minimumReleaseAge/trustPolicy bypass and undici fixes.
 NODE_MIN_VERSION=24.24.0
@@ -139,7 +143,7 @@ PRIVATE_PATTERNS=(
 # Matches that are public by design, judged per match (not per line):
 # RFC 2606 example domains, GitHub's shared SSH user, the documented harness
 # user's home, and all-zero placeholder keys and ids.
-PRIVATE_ALLOWED_RE='@example\.(com|org|net|invalid)|^git@github\.com$|^/home/buzz-agent/$|(^|[^0-9a-f])0{64}([^0-9a-f]|$)|^00000000-0000-4000-8000-000000000000$'
+PRIVATE_ALLOWED_RE='^[A-Za-z0-9._%+-]+@example\.(com|org|net|invalid)$|^git@github\.com$|^/home/buzz-agent/$|(^|[^0-9a-f])0{64}([^0-9a-f]|$)|^00000000-0000-4000-8000-000000000000$'
 # A release's pinned SHA-256 is public by design and has a key's shape, so
 # the setup's root scripts may pin one, but only on a whole line of this
 # form, in these files, so that a key cannot pass as a pin anywhere else.
@@ -149,6 +153,7 @@ HASH_PIN_FILES_RE='^runner/deploy/(node-setup|harnesses)\.sh$'
 # style is the template's concern; repo-owned shell lives elsewhere.
 TEMPLATE_HOOK_RE='^\.githooks/lib/|^\.githooks/[^/]+$'
 TEMPLATE_SHELL_RE="($TEMPLATE_HOOK_RE|^scripts/setup-hooks$)"
+SHELL_SHEBANG_RE='^#![[:space:]]*/(usr/)?bin/(env[[:space:]]+(-S[[:space:]]+)?)?(ba|z|k|da)?sh([[:space:]]|$)'
 
 quick=0
 if [ "${1:-}" = --quick ]; then
@@ -228,7 +233,8 @@ files_with() {
 }
 
 require_node() {
-	require_tool "$CHECK" node "$NODE_MIN_VERSION" 'install Node.js (mise install, see mise.toml)' node --version
+	require_tool "$CHECK" node "$NODE_MIN_VERSION" 'install Node.js (mise install, see mise.toml)' node --version ||
+		fail "node prerequisite failed"
 }
 
 # Every JS file must parse, so neither the Buzz loader nor the host meets a
@@ -309,7 +315,9 @@ check_plugin_build() {
 	has_file "$HOSTS_EXAMPLE" || fail "$BUILD_PLUGIN exists but $HOSTS_EXAMPLE is missing"
 	has_file "$HOSTS_HELPER" || fail "$BUILD_PLUGIN exists but $HOSTS_HELPER is missing"
 	require_node
-	node "$BUILD_PLUGIN" --hosts "$HOSTS_EXAMPLE" --out "$tmp/plugin" >/dev/null || fail "the plugin does not build from $HOSTS_EXAMPLE"
+	run_step 'plugin build' "$BUILD_TIMEOUT_SECONDS" \
+		node "$BUILD_PLUGIN" --hosts "$HOSTS_EXAMPLE" --out "$tmp/plugin" >/dev/null ||
+		fail "the plugin does not build from $HOSTS_EXAMPLE"
 	node --input-type=module - "$HOSTS_EXAMPLE" "$tmp/plugin/manifest.json" "$HOSTS_HELPER" <<'NODE' || fail "the built manifest does not grant exactly the hosts helper process"
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -336,13 +344,18 @@ check_shell() {
 	local path shells=() first
 	for path in "${files[@]}"; do
 		[[ "$path" =~ $TEMPLATE_SHELL_RE ]] && continue
+		[ ! -L "$path" ] && [ -f "$path" ] || continue
 		first=''
 		IFS= read -r first <"$path" || true
-		case "$path:$first" in *.sh:* | *':#!'*sh) shells+=("$path") ;; esac
+		if [[ "$path" == *.sh ]] || [[ "$first" =~ $SHELL_SHEBANG_RE ]]; then
+			shells+=("$path")
+		fi
 	done
 	[ "${#shells[@]}" -gt 0 ] || return 0
-	require_tool "$CHECK" shellcheck "$SHELLCHECK_MIN_VERSION" 'install shellcheck (https://www.shellcheck.net)' shellcheck --version
-	require_tool "$CHECK" shfmt "$SHFMT_MIN_VERSION" 'install shfmt (mise install, see mise.toml)' shfmt --version
+	require_tool "$CHECK" shellcheck "$SHELLCHECK_MIN_VERSION" 'install shellcheck (https://www.shellcheck.net)' shellcheck --version ||
+		fail "shellcheck prerequisite failed"
+	require_tool "$CHECK" shfmt "$SHFMT_MIN_VERSION" 'install shfmt (mise install, see mise.toml)' shfmt --version ||
+		fail "shfmt prerequisite failed"
 	shellcheck --external-sources --severity=style "${shells[@]}" || fail "shellcheck found problems"
 	shfmt --diff "${shells[@]}" || fail "shfmt would reformat these files; run: shfmt --write <file>"
 }
@@ -383,14 +396,20 @@ drop_hash_pins() {
 # pass. Allowed public matches are filtered per match, so an allowed value on
 # a line cannot hide a private one next to it.
 check_private_data() {
-	local pattern hits found=0
+	local pattern raw hits rc found=0
 	[ "${#files[@]}" -gt 0 ] || return 0
 	for pattern in "${PRIVATE_PATTERNS[@]}"; do
-		hits="$(grep -n -o -I -E -- "$pattern" "${files[@]}" | awk -v allowed="$PRIVATE_ALLOWED_RE" '{
-			match_text = $0
-			sub(/^[^:]*:[0-9]+:/, "", match_text)
-			if (match_text !~ allowed) print
-		}' | drop_hash_pins || true)"
+		rc=0
+		raw="$(grep -H -n -o -I -E -- "$pattern" "${files[@]}")" || rc=$?
+		[ "$rc" -le 1 ] || fail "private-data scan failed for pattern '$pattern' (grep exit $rc)"
+		hits=''
+		if [ -n "$raw" ]; then
+			hits="$(awk -v allowed="$PRIVATE_ALLOWED_RE" '{
+				match_text = $0
+				sub(/^[^:]*:[0-9]+:/, "", match_text)
+				if (match_text !~ allowed) print
+			}' <<<"$raw" | drop_hash_pins || true)"
+		fi
 		if [ -n "$hits" ]; then
 			echo >&2 "❌ $CHECK: private-data pattern '$pattern' matched:"
 			printf '%s\n' "$hits" | sed 's/^/   /' >&2
@@ -446,9 +465,23 @@ check_stage_limit() {
 # No install script runs.
 install_runner_packages() {
 	has_file "$RUNNER_LOCKFILE" || return 0
-	require_tool "$CHECK" pnpm "$PNPM_MIN_VERSION" 'install pnpm (mise install, see mise.toml)' pnpm --version
-	run_with_timeout "$PNPM_INSTALL_TIMEOUT_SECONDS" pnpm --dir "$RUNNER_DIR" install --frozen-lockfile --ignore-scripts --reporter=silent ||
+	run_step 'pnpm version' "$LOCAL_TIMEOUT_SECONDS" \
+		require_tool "$CHECK" pnpm "$PNPM_MIN_VERSION" 'install pnpm (mise install, see mise.toml)' pnpm --version ||
+		fail "pnpm prerequisite failed"
+	run_step 'runner pnpm install' "$PNPM_INSTALL_TIMEOUT_SECONDS" \
+		pnpm --dir "$RUNNER_DIR" install --frozen-lockfile --ignore-scripts --reporter=silent ||
 		fail "cannot install the runner packages from $RUNNER_LOCKFILE"
+}
+
+# Audit the runner's lockfile dependencies against the npm advisory registry.
+check_pnpm_audit() {
+	has_file "$RUNNER_LOCKFILE" || return 0
+	run_step 'pnpm version' "$LOCAL_TIMEOUT_SECONDS" \
+		require_tool "$CHECK" pnpm "$PNPM_MIN_VERSION" 'install pnpm (mise install, see mise.toml)' pnpm --version ||
+		fail "pnpm prerequisite failed"
+	run_step 'runner pnpm audit' "$PNPM_AUDIT_TIMEOUT_SECONDS" \
+		pnpm --dir "$RUNNER_DIR" audit --audit-level high --config.offline=false --config.audit=true ||
+		fail "pnpm audit found high or critical vulnerabilities (or failed to query advisories) for $RUNNER_LOCKFILE"
 }
 
 # Exact Biome version pinned in runner/package.json, so an outdated install or
@@ -521,8 +554,14 @@ check_runner() {
 		"./$LINK_TOOLCHAIN" "$clone" >/dev/null || fail "cannot link the buzz-app clone $clone"
 	fi
 	install_runner_packages
-	node "$BUILD_RUNNER" --out "$tmp/runner" || fail "the runner does not type check or build"
-	BUZZ_RUNNER_BUNDLE="$tmp/runner/$RUNNER_BUNDLE_NAME" run_with_timeout "$SMOKE_TIMEOUT_SECONDS" node "$RUNNER_SMOKE" ||
+	run_step 'runner TypeScript check' "$BUILD_TIMEOUT_SECONDS" \
+		"$TSC_BIN" --noEmit -p "$RUNNER_DIR/tsconfig.json" ||
+		fail "runner TypeScript diagnostics failed"
+	run_step 'runner build' "$BUILD_TIMEOUT_SECONDS" \
+		node "$BUILD_RUNNER" --out "$tmp/runner" ||
+		fail "the runner does not type check or build"
+	run_step 'runner smoke scenarios' "$SMOKE_TIMEOUT_SECONDS" \
+		env "BUZZ_RUNNER_BUNDLE=$tmp/runner/$RUNNER_BUNDLE_NAME" node "$RUNNER_SMOKE" ||
 		fail "runner smoke run failed"
 }
 
@@ -531,7 +570,8 @@ check_markdown() {
 	local list
 	list="$(files_with md MD markdown)"
 	[ -n "$list" ] || return 0
-	require_tool "$CHECK" markdownlint-cli2 "$MARKDOWNLINT_MIN_VERSION" 'install markdownlint-cli2 (mise install, see mise.toml)' markdownlint-cli2 --help
+	require_tool "$CHECK" markdownlint-cli2 "$MARKDOWNLINT_MIN_VERSION" 'install markdownlint-cli2 (mise install, see mise.toml)' markdownlint-cli2 --help ||
+		fail "markdownlint prerequisite failed"
 	# shellcheck disable=SC2086  # one path per word
 	markdownlint-cli2 --config "$HOOK_LIB/markdownlint.jsonc" -- $list || fail "markdownlint found problems"
 }
@@ -540,30 +580,36 @@ check_complexity() {
 	local list
 	list="$(files_with js mjs cjs ts | grep -v -E "$TEMPLATE_HOOK_RE" || true)"
 	[ -n "$list" ] || return 0
-	require_tool "$CHECK" lizard "$LIZARD_MIN_VERSION" 'install lizard (mise install, see mise.toml)' lizard --version
+	require_tool "$CHECK" lizard "$LIZARD_MIN_VERSION" 'install lizard (mise install, see mise.toml)' lizard --version ||
+		fail "lizard prerequisite failed"
 	# shellcheck disable=SC2086  # one path per word
 	lizard --CCN "$LIZARD_MAX_CCN" --length "$LIZARD_MAX_LENGTH" --warnings_only $list ||
 		fail "lizard: a function is above CCN $LIZARD_MAX_CCN or $LIZARD_MAX_LENGTH lines"
 }
 
-# The registry JavaScript rule set adds rules (DOM XSS, insecure randomness,
-# ...) to the generic hook's vendored offline rules.
+# Scan every JavaScript and TypeScript source in the tree with the vendored offline Semgrep rules.
 check_semgrep() {
 	local list
 	list="$(files_with js mjs cjs ts | grep -v -E "$TEMPLATE_HOOK_RE" || true)"
 	[ -n "$list" ] || return 0
-	require_tool "$CHECK" semgrep "$SEMGREP_MIN_VERSION" 'install semgrep (https://semgrep.dev)' semgrep --version
+	run_step 'semgrep version' "$LOCAL_TIMEOUT_SECONDS" \
+		require_tool "$CHECK" semgrep "$SEMGREP_MIN_VERSION" 'install semgrep (https://semgrep.dev)' semgrep --version ||
+		fail "semgrep prerequisite failed"
 	# shellcheck disable=SC2086  # one path per word
-	run_with_timeout "$SEMGREP_TIMEOUT_SECONDS" semgrep scan --config "$SEMGREP_REGISTRY_CONFIG" \
-		--metrics=off --disable-version-check --error --quiet -- $list ||
-		fail "semgrep $SEMGREP_REGISTRY_CONFIG failed (finding, network error or timeout)"
+	run_step 'semgrep vendored scan' "$SEMGREP_TIMEOUT_SECONDS" \
+		env SEMGREP_SEND_METRICS=off SEMGREP_ENABLE_VERSION_CHECK=0 \
+		semgrep scan --config "$SEMGREP_RULES_DIR" --metrics=off --disable-version-check \
+		--severity ERROR --error --quiet -- $list ||
+		fail "semgrep ($SEMGREP_RULES_DIR) failed (finding, error or timeout)"
 }
 
 # Second, independent secret engine next to gitleaks, plus misconfiguration
 # rules for the unit, workflows or container files.
 check_trivy() {
-	require_tool "$CHECK" trivy "$TRIVY_MIN_VERSION" 'install trivy (https://trivy.dev)' trivy --version
-	run_with_timeout "$TRIVY_TIMEOUT_SECONDS" trivy fs --quiet --scanners secret,misconfig \
+	run_step 'trivy version' "$LOCAL_TIMEOUT_SECONDS" \
+		require_tool "$CHECK" trivy "$TRIVY_MIN_VERSION" 'install trivy (https://trivy.dev)' trivy --version ||
+		fail "trivy prerequisite failed"
+	run_step 'trivy scan' "$TRIVY_TIMEOUT_SECONDS" trivy fs --quiet --scanners secret,misconfig \
 		--skip-dirs .git --skip-dirs "$TOOLCHAIN_LINK" --skip-dirs "$RUNNER_DIR/node_modules" \
 		--exit-code 1 --timeout "${TRIVY_TIMEOUT_SECONDS}s" . ||
 		fail "trivy found secrets or misconfigurations (or failed to run)"
@@ -574,22 +620,23 @@ for path in "${files[@]}"; do
 	case "$path" in *[[:space:]]*) fail "path with white space is not supported: $path" ;; esac
 done
 
-check_js_syntax
-check_json
-check_manifest
-check_shell
-check_private_data
-check_stage_limit
-check_part_factories
-check_biome
+run_step 'JavaScript syntax' "$LOCAL_TIMEOUT_SECONDS" check_js_syntax
+run_step 'JSON syntax' "$LOCAL_TIMEOUT_SECONDS" check_json
+run_step 'plugin manifest' "$LOCAL_TIMEOUT_SECONDS" check_manifest
+run_step 'shell checks' "$LOCAL_TIMEOUT_SECONDS" check_shell
+run_step 'private data scan' "$LOCAL_TIMEOUT_SECONDS" check_private_data
+run_step 'stage limit parity' "$LOCAL_TIMEOUT_SECONDS" check_stage_limit
+run_step 'part factories parity' "$LOCAL_TIMEOUT_SECONDS" check_part_factories
+run_step 'Biome lint and format' "$LOCAL_TIMEOUT_SECONDS" check_biome
 if [ "$quick" -eq 1 ]; then
 	exit 0
 fi
 check_plugin_build
-check_install_dry_run
-check_markdown
-check_complexity
+run_step 'install dry-run' "$LOCAL_TIMEOUT_SECONDS" check_install_dry_run
+run_step 'Markdown lint' "$LOCAL_TIMEOUT_SECONDS" check_markdown
+run_step 'complexity scan' "$LOCAL_TIMEOUT_SECONDS" check_complexity
 check_semgrep
 check_trivy
+check_pnpm_audit
 check_runner
 echo "✅ $CHECK: all checks passed for $target"
