@@ -635,6 +635,13 @@ async function setupDone({ check, attempt }) {
   return done;
 }
 
+/** Extracts the pinned NODE_VERSION from node-setup.sh for smoke detail assertions. */
+function readNodeSetupVersion(nodeSetupScript) {
+  const match = /^readonly NODE_VERSION=([0-9.]+)$/m.exec(nodeSetupScript);
+  if (!match) throw new Error("node-setup.sh is missing NODE_VERSION");
+  return match[1];
+}
+
 /** What ran on the machine, and how, in the full setup. @param {Scenarios} s */
 function doneCallChecks({ check, root }, done) {
   const argvText = JSON.stringify(done.calls.map((call) => call.argv));
@@ -663,16 +670,18 @@ function doneCallChecks({ check, root }, done) {
         .every((call) => !call.stdin.includes(PASSWORD)) &&
       !JSON.stringify(done.events).includes(PASSWORD),
   );
+  const nodeSetupScript = readFileSync(join(root, NODE_SETUP_SCRIPT), "utf8");
+  const nodeVersion = readNodeSetupVersion(nodeSetupScript);
   check(
     "setup: root runs node-setup.sh as committed, from its command, before the copy",
     done.nodeRuns.length === 1 &&
-      done.nodeRuns[0].script === readFileSync(join(root, NODE_SETUP_SCRIPT), "utf8") &&
+      done.nodeRuns[0].script === nodeSetupScript &&
       done.calls.indexOf(nodeInstall) === 1 &&
       done.events.some(
         (event) =>
           event.step === "node" &&
           event.state === "done" &&
-          event.detail === "Node 24.22.1 at /opt/buzz-runner/node",
+          event.detail === `Node ${nodeVersion} at ${RUNNER_NODE}`,
       ),
   );
   const rootRun = done.rootRuns[0];

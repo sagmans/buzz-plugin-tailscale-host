@@ -30,9 +30,9 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 # The pinned release (Node 24 LTS, a security release), and the SHA-256 of
 # its .tar.gz per machine type. .tar.gz, not .tar.xz: gzip is on every
 # Linux, xz is not.
-readonly NODE_VERSION=24.22.1
-readonly NODE_SHA256_X64=eb6728e77c576a35162c122c45ccadf224d89ff00abc8dae46cc2897c6002d7c
-readonly NODE_SHA256_ARM64=33c37be234ba8bee041961047b19160f4d7d0f164e8e246f78bdd10feff148b3
+readonly NODE_VERSION=24.24.0
+readonly NODE_SHA256_X64=dde10a3a9dc4b3a942ecd0aef322dd9ed3ad869eebe7988cfba8101efd6ea937
+readonly NODE_SHA256_ARM64=b6f6681e3560e4d61ffbcd6686e25640624276f4b6b28015647bbeee0fb9a5a8
 readonly NODE_DIST=https://nodejs.org/dist
 readonly VERSION_RE='^[0-9]+\.[0-9]+\.[0-9]+$'
 # The folder and the link that setup.sh and host-setup.mjs NODE_PATHS name

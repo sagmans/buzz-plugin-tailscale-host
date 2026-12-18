@@ -105,9 +105,9 @@ SMOKE_TIMEOUT_SECONDS=600
 # The runner install may fetch packages missing from the local pnpm store.
 PNPM_INSTALL_TIMEOUT_SECONDS=300
 SEMGREP_REGISTRY_CONFIG=p/javascript
-# Security floors: carry the November 2026 Node.js CVE fixes and pnpm's
+# Security floors: carry the December 2026 Node.js CVE fixes and pnpm's
 # minimumReleaseAge/trustPolicy bypass and undici fixes.
-NODE_MIN_VERSION=24.22.3
+NODE_MIN_VERSION=24.24.0
 # Older pnpm reads the minimum release age settings differently. No
 # packageManager field pins it: pnpm 12 then writes a second YAML document
 # into the lockfile, and osv-scanner reads only the first, so the dependency

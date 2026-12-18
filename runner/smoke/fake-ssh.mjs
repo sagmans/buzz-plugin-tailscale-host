@@ -46,7 +46,7 @@ const ROOT_RUN_RE =
  * arguments, at the end of the remote shell's quoted command. */
 const NODE_RUN_RE =
   /\/bin\/bash -c "\$\(printf %s ([A-Za-z0-9+/=]+) \| \/usr\/bin\/base64 -d\)" node-setup\.sh'$/;
-const NODE_LINE = "@@node /opt/buzz-runner/node 24.22.1\n";
+const NODE_VERSION_RE = /^readonly NODE_VERSION=([0-9.]+)$/m;
 const MANIFEST = "MANIFEST";
 const TAMPERED_FILE = "runner/deploy/install.sh";
 /** setup.sh STAGE_BYTES_MAX: the most bytes of listed files root copies. */
@@ -149,9 +149,15 @@ function sudoChecked() {
 
 const nodeRun = NODE_RUN_RE.exec(command);
 if (nodeRun) {
+  const decodedNodeScript = Buffer.from(nodeRun[1], "base64").toString("utf8");
+  const versionMatch = NODE_VERSION_RE.exec(decodedNodeScript);
+  if (!versionMatch) {
+    process.stderr.write("fake-ssh: NODE_VERSION missing from node-setup.sh\n");
+    process.exit(1);
+  }
   appendFileSync(
     process.env.FAKE_SSH_LOG,
-    `${JSON.stringify({ nodeRun: { script: Buffer.from(nodeRun[1], "base64").toString("utf8") } })}\n`,
+    `${JSON.stringify({ nodeRun: { script: decodedNodeScript } })}\n`,
   );
   sudoChecked();
   const code = Number(process.env.FAKE_SSH_NODE_EXIT || 0);
@@ -161,7 +167,7 @@ if (nodeRun) {
     );
     process.exit(code);
   }
-  process.stdout.write(NODE_LINE);
+  process.stdout.write(`@@node /opt/buzz-runner/node ${versionMatch[1]}\n`);
   process.exit(0);
 }
 
