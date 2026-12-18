@@ -189,11 +189,15 @@ use_mise_tools "$REPO_TOP" "$target"
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/repo-check.XXXXXX")"
 # Only the mktemp directory this run created, never a computed parent.
 cleanup() {
-	case "$tmp" in
+	local rc=$?
+	case "${tmp:-}" in
 	*/repo-check.*) rm -rf -- "$tmp" ;;
 	esac
+	return "$rc"
 }
 trap cleanup EXIT
+trap 'trap - INT TERM; cleanup; exit 130' INT
+trap 'trap - INT TERM; cleanup; exit 143' TERM
 
 fail() {
 	echo >&2 "❌ $CHECK: $*"
@@ -235,6 +239,13 @@ files_with() {
 require_node() {
 	require_tool "$CHECK" node "$NODE_MIN_VERSION" 'install Node.js (mise install, see mise.toml)' node --version ||
 		fail "node prerequisite failed"
+}
+
+# Require pnpm at the verified version floor before lockfile install or audit runs.
+require_pnpm() {
+	run_step 'pnpm version' "$LOCAL_TIMEOUT_SECONDS" \
+		require_tool "$CHECK" pnpm "$PNPM_MIN_VERSION" 'install pnpm (mise install, see mise.toml)' pnpm --version ||
+		fail "pnpm prerequisite failed"
 }
 
 # Every JS file must parse, so neither the Buzz loader nor the host meets a
@@ -404,11 +415,14 @@ check_private_data() {
 		[ "$rc" -le 1 ] || fail "private-data scan failed for pattern '$pattern' (grep exit $rc)"
 		hits=''
 		if [ -n "$raw" ]; then
-			hits="$(awk -v allowed="$PRIVATE_ALLOWED_RE" '{
-				match_text = $0
-				sub(/^[^:]*:[0-9]+:/, "", match_text)
-				if (match_text !~ allowed) print
-			}' <<<"$raw" | drop_hash_pins || true)"
+			hits="$(PRIVATE_ALLOWED_RE="$PRIVATE_ALLOWED_RE" awk '
+				BEGIN { allowed = ENVIRON["PRIVATE_ALLOWED_RE"] }
+				{
+					match_text = $0
+					sub(/^[^:]*:[0-9]+:/, "", match_text)
+					if (match_text !~ allowed) print
+				}
+			' <<<"$raw" | drop_hash_pins || true)"
 		fi
 		if [ -n "$hits" ]; then
 			echo >&2 "❌ $CHECK: private-data pattern '$pattern' matched:"
@@ -465,9 +479,7 @@ check_stage_limit() {
 # No install script runs.
 install_runner_packages() {
 	has_file "$RUNNER_LOCKFILE" || return 0
-	run_step 'pnpm version' "$LOCAL_TIMEOUT_SECONDS" \
-		require_tool "$CHECK" pnpm "$PNPM_MIN_VERSION" 'install pnpm (mise install, see mise.toml)' pnpm --version ||
-		fail "pnpm prerequisite failed"
+	require_pnpm
 	run_step 'runner pnpm install' "$PNPM_INSTALL_TIMEOUT_SECONDS" \
 		pnpm --dir "$RUNNER_DIR" install --frozen-lockfile --ignore-scripts --reporter=silent ||
 		fail "cannot install the runner packages from $RUNNER_LOCKFILE"
@@ -476,9 +488,7 @@ install_runner_packages() {
 # Audit the runner's lockfile dependencies against the npm advisory registry.
 check_pnpm_audit() {
 	has_file "$RUNNER_LOCKFILE" || return 0
-	run_step 'pnpm version' "$LOCAL_TIMEOUT_SECONDS" \
-		require_tool "$CHECK" pnpm "$PNPM_MIN_VERSION" 'install pnpm (mise install, see mise.toml)' pnpm --version ||
-		fail "pnpm prerequisite failed"
+	require_pnpm
 	run_step 'runner pnpm audit' "$PNPM_AUDIT_TIMEOUT_SECONDS" \
 		pnpm --dir "$RUNNER_DIR" audit --audit-level high --config.offline=false --config.audit=true ||
 		fail "pnpm audit found high or critical vulnerabilities (or failed to query advisories) for $RUNNER_LOCKFILE"
